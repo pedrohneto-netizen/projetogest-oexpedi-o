@@ -223,7 +223,10 @@ def enrich_queue_driver_columns(q: pd.DataFrame) -> pd.DataFrame:
     q["Placa"] = q[plate_col].apply(normalize_plate)
     q["Driver_ID"] = q[driver_id_col].astype(str).str.strip()
     q["Driver_Name"] = q[driver_name_col].astype(str).str.strip()
-    q["CheckIn_Time"] = resolve_checkin_series(q)
+    if "CheckIn_Time" not in q.columns:
+        q["CheckIn_Time"] = resolve_checkin_series(q)
+    else:
+        q["CheckIn_Time"] = pd.to_datetime(q["CheckIn_Time"], errors="coerce")
     q["Date"] = q["CheckIn_Time"].dt.date
     q["Hour"] = q["CheckIn_Time"].dt.hour
     q["Motorista_Chave"] = (
@@ -466,7 +469,6 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
     occ_df = pd.DataFrame(occ_rows)
     idle_df = pd.DataFrame(idle_rows)
 
-    # Restringe ao universo de drivers que fizeram check-in no QueueList quando presente
     if checkin_plates is not None and not occ_df.empty:
         occ_df = occ_df[occ_df["Placa"].isin(checkin_plates)].copy()
 
@@ -476,6 +478,7 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
         q = enrich_queue_driver_columns(queue_df)
         occ_sub = (
             occ_df[["Placa", "Queue", "Dock Name", "Occupy Time", "Release Time", "Duration Min"]]
+            .drop_duplicates(subset=["Placa", "Queue"])
             .copy()
             if not occ_df.empty
             else pd.DataFrame(columns=["Placa", "Queue", "Dock Name", "Occupy Time", "Release Time", "Duration Min"])
@@ -485,7 +488,12 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
             left_on=["Placa", "Queue Number"],
             right_on=["Placa", "Queue"],
             how="left",
+            suffixes=("", "_occ"),
         )
+        merged["Occupy Time"] = pd.to_datetime(merged.get("Occupy Time"), errors="coerce")
+        merged["Release Time"] = pd.to_datetime(merged.get("Release Time"), errors="coerce")
+        merged["CheckIn_Time"] = pd.to_datetime(merged.get("CheckIn_Time"), errors="coerce")
+
         merged["Espera_CheckIn_Encoste_Min"] = (
             (merged["Occupy Time"] - merged["CheckIn_Time"]).dt.total_seconds() / 60.0
         ).where(lambda s: (s >= 0) & (s <= 480))
@@ -510,7 +518,11 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
             Estouro_40m=("Espera_CheckIn_Encoste_Min", lambda s: int((s > SLA_WAIT_MAX).sum())),
         )
 
-    all_plates = sorted(checkin_plates) if checkin_plates is not None else sorted(occ_df["Placa"].dropna().unique()) if not occ_df.empty else []
+    all_plates = (
+        sorted(checkin_plates)
+        if checkin_plates is not None
+        else sorted(occ_df["Placa"].dropna().unique()) if not occ_df.empty else []
+    )
     master_rows = []
     for p in all_plates:
         p_occ = occ_df[occ_df["Placa"] == p] if not occ_df.empty else pd.DataFrame()
@@ -540,13 +552,28 @@ def build_hourly_management_report(queue_df: pd.DataFrame, occ_df: pd.DataFrame,
 
     if not queue_df.empty:
         q = enrich_queue_driver_columns(queue_df)
-        occ_sub = (
-            occ_df[["Placa", "Queue", "Dock Name", "Occupy Time", "Release Time", "Duration Min"]]
-            .copy()
-            if not occ_df.empty
-            else pd.DataFrame(columns=["Placa", "Queue", "Dock Name", "Occupy Time", "Release Time", "Duration Min"])
-        )
-        merged = q.merge(occ_sub, left_on=["Placa", "Queue Number"], right_on=["Placa", "Queue"], how="left")
+
+        if "Occupy Time" in q.columns:
+            merged = q.copy()
+        else:
+            occ_cols = ["Placa", "Queue", "Dock Name", "Occupy Time", "Release Time", "Duration Min"]
+            if not occ_df.empty and all(c in occ_df.columns for c in occ_cols):
+                occ_sub = occ_df[occ_cols].drop_duplicates(subset=["Placa", "Queue"]).copy()
+                merged = q.merge(
+                    occ_sub,
+                    left_on=["Placa", "Queue Number"],
+                    right_on=["Placa", "Queue"],
+                    how="left",
+                    suffixes=("", "_occ"),
+                )
+            else:
+                merged = q.copy()
+                merged["Occupy Time"] = pd.NaT
+                merged["Release Time"] = pd.NaT
+                merged["Duration Min"] = np.nan
+
+        merged["Occupy Time"] = pd.to_datetime(merged.get("Occupy Time"), errors="coerce")
+        merged["CheckIn_Time"] = pd.to_datetime(merged.get("CheckIn_Time"), errors="coerce")
         merged["Espera_CheckIn_Encoste_Min"] = (
             (merged["Occupy Time"] - merged["CheckIn_Time"]).dt.total_seconds() / 60.0
         ).where(lambda s: (s >= 0) & (s <= 480))
@@ -557,7 +584,7 @@ def build_hourly_management_report(queue_df: pd.DataFrame, occ_df: pd.DataFrame,
             Viagens=("Queue Number", "count"),
         )
         hr_w = merged.groupby("Hour", dropna=True).agg(
-            Pareados_DockLog=("Occupy Time", "count"),
+            Pareados_DockLog=("Occupy Time", lambda s: int(s.notna().sum())),
             Espera_Media_Min=("Espera_CheckIn_Encoste_Min", "mean"),
             Estouro_Espera_40m=("Espera_CheckIn_Encoste_Min", lambda s: int((s > SLA_WAIT_MAX).sum())),
         )
@@ -565,23 +592,33 @@ def build_hourly_management_report(queue_df: pd.DataFrame, occ_df: pd.DataFrame,
         hr_q = pd.DataFrame()
         hr_w = pd.DataFrame()
 
-    hr_o = (
-        occ_df.groupby(occ_df["Occupy Time"].dt.hour).agg(
-            Ciclos_Ocup=("Duration Min", "count"),
-            Ocup_Media_Min=("Duration Min", "mean"),
-            SLA_Ocup_Pct=("Duration Min", lambda s: float((s <= SLA_OCC_MAX).mean() * 100)),
+    if not occ_df.empty and "Occupy Time" in occ_df.columns:
+        occ_valid = occ_df.copy()
+        occ_valid["Occupy Time"] = pd.to_datetime(occ_valid["Occupy Time"], errors="coerce")
+        occ_valid = occ_valid.dropna(subset=["Occupy Time"])
+        hr_o = (
+            occ_valid.groupby(occ_valid["Occupy Time"].dt.hour).agg(
+                Ciclos_Ocup=("Duration Min", "count"),
+                Ocup_Media_Min=("Duration Min", "mean"),
+                SLA_Ocup_Pct=("Duration Min", lambda s: float((s <= SLA_OCC_MAX).mean() * 100)),
+            )
+            if not occ_valid.empty else pd.DataFrame()
         )
-        if not occ_df.empty else pd.DataFrame()
-    )
-    hr_i = (
-        idle_df.groupby("Hour").agg(
+    else:
+        hr_o = pd.DataFrame()
+
+    if not idle_df.empty and "Hour" in idle_df.columns:
+        hr_i = idle_df.groupby("Hour").agg(
             Ocios_Media_Min=("Idle Min", "mean"),
             SLA_Ocios_Pct=("Idle Min", lambda s: float((s <= SLA_IDLE_MAX).mean() * 100)),
         )
-        if not idle_df.empty else pd.DataFrame()
-    )
+    else:
+        hr_i = pd.DataFrame()
 
     parts = [p for p in (hr_q, hr_w, hr_o, hr_i) if not p.empty]
+    if not parts:
+        return pd.DataFrame()
+
     out = pd.concat(parts, axis=1).reset_index().rename(columns={"index": "Hora", "Hour": "Hora"})
     out = out.sort_values("Hora").reset_index(drop=True)
     if "CheckIns_Unicos" in out.columns and "Ciclos_Ocup" in out.columns:
