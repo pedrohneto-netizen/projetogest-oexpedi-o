@@ -30,6 +30,8 @@ SLA_IDLE_MAX = 3.0       # Bancadas vazias: <= 3 min
 SLA_OCC_MAX = 10.0       # Bancadas ocupadas: <= 10 min
 SLA_WAIT_MAX = 40.0      # Espera do motorista: <= 40 min
 
+PLATE_REGEX = re.compile(r"^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$")
+
 STATUS_MAP = {
     "pending": "Pendente (Devolução)",
     "pendente": "Pendente (Devolução)",
@@ -140,7 +142,7 @@ st.markdown(
     """
     <div class="neon-header">
         <h1>🔥 SPX DockLog + QueueList — Controle Neon por Placa</h1>
-        <p>Apenas mesas <b>abertas e ativas</b> • Placas <b>deduplicadas</b> entre bases • Metas: <b>≤ 3m vazia</b> • <b>≤ 10m ocupada</b> • <b>≤ 40m espera</b></p>
+        <p>Compilação integral do ZIP • Placas deduplicadas • Auditoria de mesas • Metas: <b>≤ 3m vazia</b> • <b>≤ 10m ocupada</b> • <b>≤ 40m espera</b></p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -154,7 +156,9 @@ def normalize_plate(value) -> str | None:
     if pd.isna(value):
         return None
     cleaned = re.sub(r"[^A-Z0-9]", "", str(value).upper().strip())
-    return cleaned or None
+    if not cleaned or cleaned in {"NAN", "NONE", "NULL", "0", "NA"}:
+        return None
+    return cleaned if PLATE_REGEX.match(cleaned) else None
 
 
 def normalize_queue_status(value) -> str:
@@ -175,7 +179,7 @@ def read_csv_bytes(content: bytes) -> pd.DataFrame | None:
     return None
 
 
-@st.cache_data(show_spinner="Consolidando ZIP de CSVs do DockLog...")
+@st.cache_data(show_spinner="Compilando todos os CSVs do ZIP...")
 def load_docklog_zip(files_payload: list[tuple[str, bytes]]) -> pd.DataFrame:
     frames = []
     for fname, raw_bytes in files_payload:
@@ -249,7 +253,7 @@ def load_docklog_zip(files_payload: list[tuple[str, bytes]]) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(show_spinner="Lendo QueueList...")
+@st.cache_data(show_spinner="Lendo e consolidando QueueList...")
 def load_queue_list(files_payload: list[tuple[str, bytes]]) -> pd.DataFrame:
     frames = []
     for fname, raw_bytes in files_payload:
@@ -303,9 +307,9 @@ def load_queue_list(files_payload: list[tuple[str, bytes]]) -> pd.DataFrame:
 
 
 # =========================================================
-# 3. ESTADO DAS MESAS, CICLOS E UNIFICAÇÃO DE PLACAS
+# 3. COMPILAÇÃO, CRUZAMENTO E RESUMO EXECUTIVO
 # =========================================================
-@st.cache_data(show_spinner="Calculando estado das mesas, ciclos e placas...")
+@st.cache_data(show_spinner="Calculando estado das mesas, ciclos e cruzamento...")
 def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
     dock_df = df[df["Dock Name"].notna()].copy()
     occ_rows, idle_rows, dock_state_rows = [], [], []
@@ -396,33 +400,48 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
     occ_df = pd.DataFrame(occ_rows)
     idle_df = pd.DataFrame(idle_rows)
 
-    # Cruza QueueList com DockLog sem duplicar placa
+    # Cruzamento QueueList (espera/chegada) + DockLog (ocupação/mesas) por Placa
     journey_df = pd.DataFrame()
     if not queue_df.empty:
-        merged = queue_df.copy()
+        q_clean = queue_df.dropna(subset=["Placa"]).copy()
+        q_agg = q_clean.groupby("Placa", as_index=False).agg(
+            Chegada_Galpao=("Chegada_Galpao", "min"),
+            Status_Operacional=("Status_Operacional", "last"),
+            Queue_Number=("Queue Number", "last"),
+            Driver_Name=("Driver Name", "last") if "Driver Name" in q_clean.columns else ("Placa", "count"),
+            Agency=("Agency", "last") if "Agency" in q_clean.columns else ("Placa", "count"),
+            Queue_Wait_Min=("Queue_Wait_Min", "max"),
+            Date=("Date", "min"),
+            Hour=("Hour", "min"),
+        )
         if not occ_df.empty:
-            occ_sub = occ_df[["Placa", "Queue", "Occupy Time", "Release Time", "Dock Name", "Duration Min", "Release Cat"]].copy()
-            merged = merged.merge(
-                occ_sub,
-                left_on=["Placa", "Queue Number"],
-                right_on=["Placa", "Queue"],
-                how="left",
+            occ_agg = occ_df.dropna(subset=["Placa"]).groupby("Placa", as_index=False).agg(
+                Primeiro_Occupy=("Occupy Time", "min"),
+                Ultimo_Release=("Release Time", "max"),
+                Dock_Name=("Dock Name", lambda s: ", ".join(sorted(s.dropna().unique()))),
+                Ocup_Media_Min=("Duration Min", "mean"),
+                Ciclos=("Duration Min", "count"),
             )
-            merged = merged.sort_values("Occupy Time").drop_duplicates(subset=["Placa", "Queue Number"], keep="last")
-            merged["Ate_Encostar_Min"] = (merged["Occupy Time"] - merged["Chegada_Galpao"]).dt.total_seconds() / 60.0
+            merged = pd.merge(q_agg, occ_agg, on="Placa", how="outer")
+            merged["Ate_Encostar_Min"] = (merged["Primeiro_Occupy"] - merged["Chegada_Galpao"]).dt.total_seconds() / 60.0
             merged["Ate_Encostar_Min"] = merged["Ate_Encostar_Min"].where(
                 (merged["Ate_Encostar_Min"] >= 0) & (merged["Ate_Encostar_Min"] <= 480)
             )
-            merged["Pareado_DockLog"] = merged["Occupy Time"].notna()
+            merged["Pareado_DockLog"] = merged["Primeiro_Occupy"].notna()
         else:
-            merged["Dock Name"] = None
+            merged = q_agg.copy()
             merged["Ate_Encostar_Min"] = np.nan
             merged["Pareado_DockLog"] = False
+            merged["Dock_Name"] = None
 
-        merged["Espera_SLA_Min"] = merged["Ate_Encostar_Min"].fillna(merged["Queue_Wait_Min"])
+        merged["Espera_SLA_Min"] = np.where(
+            merged["Queue_Wait_Min"].fillna(0) > 0,
+            merged["Queue_Wait_Min"],
+            merged["Ate_Encostar_Min"],
+        )
         journey_df = merged
 
-    # Cadastro mestre unificado por Placa (sem contagem dupla entre bases)
+    # Cadastro mestre unificado por Placa (sem contagem dupla)
     d_plates = set(df["Placa"].dropna().unique())
     q_plates = set(queue_df["Placa"].dropna().unique()) if not queue_df.empty and "Placa" in queue_df.columns else set()
     all_plates = sorted(d_plates | q_plates)
@@ -450,6 +469,28 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
     master_plates_df = pd.DataFrame(master_rows)
 
     return dock_state_df, occ_df, idle_df, journey_df, master_plates_df
+
+
+def build_executive_summary(df_all, queue_all, occ_all, idle_all, master_plates) -> dict:
+    files_count = int(df_all["_source_file"].nunique()) if "_source_file" in df_all.columns else 1
+    periodo = (
+        f"{df_all['dt'].min().strftime('%d/%m %H:%M')} → {df_all['dt'].max().strftime('%d/%m %H:%M')}"
+        if not df_all.empty else "N/A"
+    )
+    matched = int((master_plates["Origem_Bases"] == "DockLog + QueueList").sum()) if not master_plates.empty else 0
+    return {
+        "Arquivos_ZIP": files_count,
+        "Periodo": periodo,
+        "Linhas_DockLog": int(len(df_all)),
+        "Linhas_QueueList": int(len(queue_all)),
+        "Placas_Unicas": int(len(master_plates)),
+        "Placas_Cruzadas": matched,
+        "Ciclos_Ocupacao": int(len(occ_all)),
+        "Ocup_Media_Min": round(float(occ_all["Duration Min"].mean()), 2) if not occ_all.empty else 0.0,
+        "SLA_Ocup_Pct": round(float((occ_all["Duration Min"] <= SLA_OCC_MAX).mean() * 100), 1) if not occ_all.empty else 0.0,
+        "Idle_Media_Min": round(float(idle_all["Idle Min"].mean()), 2) if not idle_all.empty else 0.0,
+        "SLA_Idle_Pct": round(float((idle_all["Idle Min"] <= SLA_IDLE_MAX).mean() * 100), 1) if not idle_all.empty else 0.0,
+    }
 
 
 def apply_band_filter(series: pd.Series, band: str, sla_max: float) -> pd.Series:
@@ -490,7 +531,7 @@ def apply_plotly_neon(fig, title: str, x_title: str = "", y_title: str = "", rot
 with st.sidebar:
     st.markdown(f"<h3 style='color:{NEON_GLOW};margin-top:0;'>📂 Importação</h3>", unsafe_allow_html=True)
     zip_uploads = st.file_uploader("1. ZIP / CSVs DockLog", type=["zip", "csv"], accept_multiple_files=True)
-    queue_uploads = st.file_uploader("2. QueueList (Expedição)", type=["csv", "xlsx", "xls", "zip"], accept_multiple_files=True)
+    queue_uploads = st.file_uploader("2. QueueList (Espera/Fila)", type=["csv", "xlsx", "xls", "zip"], accept_multiple_files=True)
 
 if not zip_uploads:
     st.info("Envie o **.zip** com os CSVs do `DockLog` e, se desejar, o **`QueueList_*.csv`** na barra lateral.")
@@ -504,113 +545,109 @@ if df.empty or "Action" not in df.columns or "Dock Name" not in df.columns:
 queue_df = load_queue_list([(f.name, f.getvalue()) for f in queue_uploads]) if queue_uploads else pd.DataFrame()
 dock_state_df, occ_df, idle_df, journey_df, master_plates_df = compute_all_metrics(df, queue_df)
 
+# Resumo Executivo Consolidado (lote inteiro, antes dos filtros de tela)
+summary = build_executive_summary(df, queue_df, occ_df, idle_df, master_plates_df)
+with st.expander("📌 Histórico Resumido Consolidado (ZIP Completo + QueueList)", expanded=True):
+    st.dataframe(pd.DataFrame([summary]), use_container_width=True, hide_index=True)
+    st.download_button(
+        "⬇️ Exportar Resumo Executivo (CSV)",
+        pd.DataFrame([summary]).to_csv(index=False).encode("utf-8-sig"),
+        "resumo_executivo_operacao.csv",
+        "text/csv",
+    )
+
 with st.sidebar:
     st.divider()
     st.markdown(f"<h3 style='color:{NEON_GLOW};'>🎛️ Filtros (Lista Suspensa)</h3>", unsafe_allow_html=True)
 
     dock_mode = st.selectbox(
         "Estado da Mesa",
-        ["Apenas abertas e ativas", "Todas que foram abertas", "Todas (inclui fechadas/inativas)"],
+        ["Abertas no período (Activate)", "Abertas e ativas no fim", "Todas (inclui fechadas)"],
         index=0,
     )
-    if dock_mode == "Apenas abertas e ativas":
-        eligible_docks = sorted(dock_state_df[dock_state_df["Elegivel_Aberta_Ativa"]]["Dock Name"].unique())
-    elif dock_mode == "Todas que foram abertas":
+    if dock_mode == "Abertas no período (Activate)":
         eligible_docks = sorted(dock_state_df[dock_state_df["Foi_Aberta"]]["Dock Name"].unique())
+    elif dock_mode == "Abertas e ativas no fim":
+        eligible_docks = sorted(dock_state_df[dock_state_df["Elegivel_Aberta_Ativa"]]["Dock Name"].unique())
     else:
         eligible_docks = sorted(dock_state_df["Dock Name"].unique())
 
-    docks_opt = ["Todas (ativas)"] + eligible_docks
-    sel_dock = st.selectbox("Mesa / Bancada", docks_opt, index=0)
+    sel_dock = st.selectbox("Mesa / Bancada", ["Todas (elegíveis)"] + eligible_docks, index=0)
+    sel_date = st.selectbox("Data", ["Todas"] + [str(d) for d in sorted(df["Date"].unique())], index=0)
+    sel_hour = st.selectbox("Hora", ["Todas"] + [f"{h:02d}h" for h in range(24)], index=0)
 
-    dates_opt = ["Todas"] + [str(d) for d in sorted(df["Date"].unique())]
-    sel_date = st.selectbox("Data", dates_opt, index=0)
-
-    occ_bands = ["Todos", "Dentro do SLA", "Estouro SLA", "0 - 5 min", "5 - 10 min", "10 - 20 min", "> 20 min"]
-    sel_occ_band = st.selectbox("Tempo de Ocupação", occ_bands, index=0)
-
-    idle_bands = ["Todos", "Dentro do SLA", "Estouro SLA", "0 - 5 min", "5 - 10 min", "10 - 20 min", "> 20 min"]
-    sel_idle_band = st.selectbox("Tempo de Ociosidade", idle_bands, index=0)
+    bands = ["Todos", "Dentro do SLA", "Estouro SLA", "0 - 5 min", "5 - 10 min", "10 - 20 min", "> 20 min"]
+    sel_occ_band = st.selectbox("Tempo de Ocupação", bands, index=0)
+    sel_idle_band = st.selectbox("Tempo de Ociosidade", bands, index=0)
 
     plates_opt = ["Todas"] + (sorted(master_plates_df["Placa"].dropna().unique()) if not master_plates_df.empty else [])
     sel_plate = st.selectbox("Placa do Motorista (Unificada)", plates_opt, index=0)
-
-    src_opt = ["Todas", "DockLog + QueueList", "Apenas DockLog", "Apenas QueueList"]
-    sel_src = st.selectbox("Origem da Placa", src_opt, index=0)
-
-    cats_opt = ["Todos"] + sorted(df["Op_Category"].unique())
-    sel_cat = st.selectbox("Perfil do Operador", cats_opt, index=0)
-
-    hours_opt = ["Todas"] + [f"{h:02d}h" for h in range(24)]
-    sel_hour = st.selectbox("Hora", hours_opt, index=0)
+    sel_src = st.selectbox("Origem da Placa", ["Todas", "DockLog + QueueList", "Apenas DockLog", "Apenas QueueList"], index=0)
+    sel_cat = st.selectbox("Perfil do Operador", ["Todos"] + sorted(df["Op_Category"].unique()), index=0)
 
     if not journey_df.empty:
-        status_opt = ["Todos"] + sorted(journey_df["Status_Operacional"].dropna().unique())
-        sel_status = st.selectbox("Status na Fila (QueueList)", status_opt, index=0)
+        sel_status = st.selectbox("Status na Fila (QueueList)", ["Todos"] + sorted(journey_df["Status_Operacional"].dropna().unique()), index=0)
     else:
         sel_status = "Todos"
 
-# Filtra placas unificadas por origem
+# Aplicação dos filtros
 valid_plates = set(master_plates_df["Placa"]) if not master_plates_df.empty else set()
 if sel_src != "Todas" and not master_plates_df.empty:
     valid_plates = set(master_plates_df[master_plates_df["Origem_Bases"] == sel_src]["Placa"])
 
-# Aplicação dos filtros (sempre respeitando mesas elegíveis)
 occ_f = occ_df.copy()
 if not occ_f.empty:
     occ_f = occ_f[occ_f["Dock Name"].isin(eligible_docks)]
-    if sel_dock != "Todas (ativas)":
+    if sel_dock != "Todas (elegíveis)":
         occ_f = occ_f[occ_f["Dock Name"] == sel_dock]
     if sel_date != "Todas":
         occ_f = occ_f[occ_f["Date"].astype(str) == sel_date]
+    if sel_hour != "Todas":
+        occ_f = occ_f[occ_f["Hour"] == int(sel_hour[:2])]
     if sel_plate != "Todas":
         occ_f = occ_f[occ_f["Placa"] == sel_plate]
     elif sel_src != "Todas":
         occ_f = occ_f[occ_f["Placa"].isin(valid_plates)]
-    if sel_hour != "Todas":
-        occ_f = occ_f[occ_f["Hour"] == int(sel_hour[:2])]
     occ_f = occ_f[apply_band_filter(occ_f["Duration Min"], sel_occ_band, SLA_OCC_MAX)]
 
 idle_f = idle_df.copy()
 if not idle_f.empty:
     idle_f = idle_f[idle_f["Dock Name"].isin(eligible_docks)]
-    if sel_dock != "Todas (ativas)":
+    if sel_dock != "Todas (elegíveis)":
         idle_f = idle_f[idle_f["Dock Name"] == sel_dock]
     if sel_date != "Todas":
         idle_f = idle_f[idle_f["Date"].astype(str) == sel_date]
-    if sel_plate != "Todas":
-        idle_f = idle_f[(idle_f["Placa"] == sel_plate) | (idle_f["Placa_Anterior"] == sel_plate)]
     if sel_hour != "Todas":
         idle_f = idle_f[idle_f["Hour"] == int(sel_hour[:2])]
+    if sel_plate != "Todas":
+        idle_f = idle_f[(idle_f["Placa"] == sel_plate) | (idle_f["Placa_Anterior"] == sel_plate)]
     idle_f = idle_f[apply_band_filter(idle_f["Idle Min"], sel_idle_band, SLA_IDLE_MAX)]
 
 journey_f = journey_df.copy()
 if not journey_f.empty:
     if sel_date != "Todas":
         journey_f = journey_f[journey_f["Date"].astype(str) == sel_date]
-    if sel_dock != "Todas (ativas)":
-        journey_f = journey_f[journey_f["Dock Name"].fillna("") == sel_dock]
+    if sel_hour != "Todas":
+        journey_f = journey_f[journey_f["Hour"] == int(sel_hour[:2])]
     if sel_plate != "Todas":
         journey_f = journey_f[journey_f["Placa"] == sel_plate]
     elif sel_src != "Todas":
         journey_f = journey_f[journey_f["Placa"].isin(valid_plates)]
-    if sel_hour != "Todas":
-        journey_f = journey_f[journey_f["Hour"] == int(sel_hour[:2])]
     if sel_status != "Todos":
         journey_f = journey_f[journey_f["Status_Operacional"] == sel_status]
 
 df_f = df.copy()
 df_f = df_f[df_f["Dock Name"].isna() | df_f["Dock Name"].isin(eligible_docks)]
-if sel_dock != "Todas (ativas)":
+if sel_dock != "Todas (elegíveis)":
     df_f = df_f[df_f["Dock Name"] == sel_dock]
 if sel_date != "Todas":
     df_f = df_f[df_f["Date"].astype(str) == sel_date]
+if sel_hour != "Todas":
+    df_f = df_f[df_f["Hour"] == int(sel_hour[:2])]
 if sel_plate != "Todas":
     df_f = df_f[df_f["Placa"] == sel_plate]
 if sel_cat != "Todos":
     df_f = df_f[df_f["Op_Category"] == sel_cat]
-if sel_hour != "Todas":
-    df_f = df_f[df_f["Hour"] == int(sel_hour[:2])]
 
 plates_f = master_plates_df.copy()
 if not plates_f.empty:
@@ -621,7 +658,7 @@ if not plates_f.empty:
 
 
 # =========================================================
-# 5. KPIs (COM PLACAS ÚNICAS SEM DUPLICIDADE)
+# 5. KPIs, 3 POSITIVOS E 3 NEGATIVOS
 # =========================================================
 avg_idle = idle_f["Idle Min"].mean() if not idle_f.empty else 0.0
 avg_occ = occ_f["Duration Min"].mean() if not occ_f.empty else 0.0
@@ -682,10 +719,11 @@ with n_col:
 st.divider()
 
 # =========================================================
-# 6. ABAS ANALÍTICAS
+# 6. ABAS ANALÍTICAS + AUDITORIA
 # =========================================================
-tab1, tab2, tab3, tab4 = st.tabs([
-    "📊 Mesas Abertas vs. SLA",
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "📊 Mesas vs. SLA",
+    "🔍 Detalhe Ocupação & Ociosidade",
     "🚚 Placas Unificadas",
     "⏳ Fila & Status (QueueList)",
     "👤 Intervenções Manuais",
@@ -710,18 +748,60 @@ with tab1:
         fig_occ = px.bar(dock_tbl, x="Dock Name", y="Ocup_Media", text=dock_tbl["Ocup_Media"].round(1), color_discrete_sequence=[NEON_ORANGE])
         fig_occ.add_hline(y=SLA_OCC_MAX, line_dash="dash", line_color=ALERT_RED, annotation_text="Meta 10m")
         fig_occ.update_traces(texttemplate="%{text}m", textposition="outside")
-        st.plotly_chart(apply_plotly_neon(fig_occ, "Tempo Médio de Ocupação por Mesa (Elegíveis)", "Mesa", "Minutos", True), use_container_width=True)
+        st.plotly_chart(apply_plotly_neon(fig_occ, "Tempo Médio de Ocupação por Mesa", "Mesa", "Minutos", True), use_container_width=True)
 
         if "Ocios_Media" in dock_tbl.columns:
             d_idle = dock_tbl.sort_values("Ocios_Media", ascending=False)
             fig_idle = px.bar(d_idle, x="Dock Name", y="Ocios_Media", text=d_idle["Ocios_Media"].round(1), color_discrete_sequence=[CYAN_ACCENT])
             fig_idle.add_hline(y=SLA_IDLE_MAX, line_dash="dash", line_color=ALERT_RED, annotation_text="Meta 3m")
             fig_idle.update_traces(texttemplate="%{text}m", textposition="outside")
-            st.plotly_chart(apply_plotly_neon(fig_idle, "Tempo Médio de Ociosidade por Mesa (Elegíveis)", "Mesa", "Minutos", True), use_container_width=True)
+            st.plotly_chart(apply_plotly_neon(fig_idle, "Tempo Médio de Ociosidade por Mesa", "Mesa", "Minutos", True), use_container_width=True)
 
         st.dataframe(dock_tbl.round(1), use_container_width=True, hide_index=True)
 
 with tab2:
+    st.markdown("### Auditoria de Ocupação de Bancada (`Occupy` → `Release`)")
+    if not occ_f.empty:
+        occ_audit = occ_f.copy()
+        occ_audit["SLA_Ocup_OK"] = np.where(occ_audit["Duration Min"] <= SLA_OCC_MAX, "OK", "ESTOURO")
+        cols_occ = [
+            c for c in [
+                "Date", "Dock Name", "Placa", "Queue", "Occupy Time", "Release Time",
+                "Duration Min", "SLA_Ocup_OK", "Occupy Op", "Release Op", "Release Cat",
+            ] if c in occ_audit.columns
+        ]
+        st.dataframe(occ_audit[cols_occ].sort_values("Occupy Time", ascending=False).round(2), use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ Baixar Prova de Ocupação (CSV)",
+            occ_audit[cols_occ].to_csv(index=False).encode("utf-8-sig"),
+            "auditoria_ocupacao_bancadas.csv",
+            "text/csv",
+        )
+    else:
+        st.info("Sem registros de ocupação para o filtro atual.")
+
+    st.divider()
+    st.markdown("### Auditoria de Ociosidade de Bancada (Tempo Vazia entre Eventos)")
+    if not idle_f.empty:
+        idle_audit = idle_f.copy()
+        idle_audit["SLA_Ocios_OK"] = np.where(idle_audit["Idle Min"] <= SLA_IDLE_MAX, "OK", "ESTOURO")
+        cols_idle = [
+            c for c in [
+                "Date", "Dock Name", "Prev Event", "Placa_Anterior", "Placa",
+                "Idle Min", "SLA_Ocios_OK", "Operator",
+            ] if c in idle_audit.columns
+        ]
+        st.dataframe(idle_audit[cols_idle].sort_values("Idle Min", ascending=False).round(2), use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ Baixar Prova de Ociosidade (CSV)",
+            idle_audit[cols_idle].to_csv(index=False).encode("utf-8-sig"),
+            "auditoria_ociosidade_bancadas.csv",
+            "text/csv",
+        )
+    else:
+        st.info("Sem registros de ociosidade para o filtro atual.")
+
+with tab3:
     if not plates_f.empty:
         src_counts = plates_f["Origem_Bases"].value_counts().reset_index()
         src_counts.columns = ["Origem", "Placas Únicas"]
@@ -739,7 +819,7 @@ with tab2:
         st.dataframe(plates_f.round(1), use_container_width=True, hide_index=True)
         st.download_button("⬇️ Exportar Placas Unificadas (CSV)", plates_f.to_csv(index=False).encode("utf-8-sig"), "placas_unificadas.csv", "text/csv")
 
-with tab3:
+with tab4:
     if not journey_f.empty:
         st_counts = journey_f["Status_Operacional"].value_counts().reset_index()
         st_counts.columns = ["Status", "Veículos"]
@@ -761,16 +841,16 @@ with tab3:
 
         cols_show = [
             c for c in [
-                "Queue Number", "Placa", "Driver Name", "Agency", "Status_Operacional",
-                "Dock Name", "Chegada_Galpao", "Occupy Time", "Release Time",
-                "Ate_Encostar_Min", "Queue_Wait_Min", "Pareado_DockLog",
+                "Queue_Number", "Placa", "Driver_Name", "Agency", "Status_Operacional",
+                "Dock_Name", "Chegada_Galpao", "Primeiro_Occupy", "Ultimo_Release",
+                "Ate_Encostar_Min", "Queue_Wait_Min", "Espera_SLA_Min", "Pareado_DockLog",
             ] if c in journey_f.columns
         ]
         st.dataframe(journey_f[cols_show].round(1).head(500), use_container_width=True, hide_index=True)
     else:
         st.info("Envie o QueueList para monitorar status vivos e gargalos de analista.")
 
-with tab4:
+with tab5:
     analistas = df_f[df_f["Op_Category"] == "Analista (@shopee.com)"]
     if not analistas.empty:
         st.dataframe(pd.crosstab(analistas["Operator"], analistas["Action"], margins=True, margins_name="Total"), use_container_width=True)
