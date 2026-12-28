@@ -142,7 +142,7 @@ st.markdown(
     """
     <div class="neon-header">
         <h1>🔥 SPX DockLog + QueueList — Controle Neon Hora a Hora</h1>
-        <p>ZIP completo compilado • Check-in + ID/Nome/Placa • Mesas abertas em ordem crescente • Metas: <b>≤ 3m vazia</b> • <b>≤ 10m ocupada</b> • <b>≤ 40m espera</b></p>
+        <p>Baseada em check-in (QueueList) • Somente mesas que operaram • Ordem crescente • Metas: <b>≤ 3m vazia</b> • <b>≤ 10m ocupada</b> • <b>≤ 40m espera</b></p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -155,7 +155,9 @@ st.markdown(
 def dock_sort_key(name: str):
     s = str(name).strip()
     m = re.search(r"(\d+)", s)
-    return (0, int(m.group(1)), s) if m else (1, 0, s)
+    if m:
+        return (0, int(m.group(1)), s)
+    return (1, 0, s)
 
 
 def sort_docks_asc(values) -> list[str]:
@@ -163,6 +165,14 @@ def sort_docks_asc(values) -> list[str]:
         {str(v).strip() for v in values if pd.notna(v) and str(v).strip()},
         key=dock_sort_key,
     )
+
+
+def is_mesa_1_to_21(name: str) -> bool:
+    s = str(name).strip().upper()
+    m = re.match(r"^MESA\s*0*(\d+)$", s)
+    if not m:
+        return False
+    return 1 <= int(m.group(1)) <= 21
 
 
 def normalize_plate(value) -> str | None:
@@ -306,7 +316,7 @@ def load_docklog_zip(files_payload: list[tuple[str, bytes]]) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(show_spinner="Lendo e consolidando QueueList...")
+@st.cache_data(show_spinner="Lendo QueueList (check-in)...")
 def load_queue_list(files_payload: list[tuple[str, bytes]]) -> pd.DataFrame:
     frames = []
     for fname, raw_bytes in files_payload:
@@ -344,24 +354,32 @@ def load_queue_list(files_payload: list[tuple[str, bytes]]) -> pd.DataFrame:
     else:
         q["Queue_Wait_Min"] = np.nan
 
+    q = q[q["CheckIn_Time"].notna()].copy()
     return q.drop_duplicates(subset=[c for c in q.columns if c != "CheckIn_Time"]).reset_index(drop=True)
 
 
 # =========================================================
-# 3. COMPILAÇÃO, MESAS ABERTAS, CRUZAMENTO E RESUMOS
+# 3. CÁLCULO BASEADO EM CHECK-IN E MESAS QUE OPERARAM
 # =========================================================
-@st.cache_data(show_spinner="Calculando mesas abertas, ciclos e cruzamento...")
+@st.cache_data(show_spinner="Calculando ciclos das mesas que operaram...")
 def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
     dock_df = df[df["Dock Name"].notna()].copy()
     occ_rows, idle_rows, dock_state_rows = [], [], []
 
+    checkin_plates = (
+        set(queue_df["Placa"].dropna().unique())
+        if (not queue_df.empty and "Placa" in queue_df.columns)
+        else None
+    )
+
     for dock, g in dock_df.groupby("Dock Name"):
         g = g.sort_values(["dt", "orig_idx"], ascending=[True, False])
-        opened_ever = (g["Action"] == "Activate").any()
-        if not opened_ever:
+        occ_cnt = int((g["Action"] == "Occupy").sum())
+        rel_cnt = int((g["Action"] == "Release").sum())
+        if occ_cnt == 0 and rel_cnt == 0:
             continue
 
-        is_active = False
+        is_active = True
         current_occ = None
         last_free_time = None
         last_free_event = None
@@ -376,14 +394,14 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
             if act == "Activate":
                 is_active = True
                 last_free_time = t
-                last_free_event = "Activate (Abertura)"
+                last_free_event = "Activate"
                 last_free_plate = None
             elif act == "Deactivate":
                 is_active = False
                 current_occ = None
                 last_free_time = None
             elif act == "Occupy":
-                if last_free_time is not None and is_active:
+                if last_free_time is not None:
                     gap_min = (t - last_free_time).total_seconds() / 60.0
                     if 0 <= gap_min <= 240:
                         idle_rows.append(
@@ -424,7 +442,7 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
                 if active_flag == "Available":
                     is_active = True
                     last_free_time = t
-                    last_free_event = "Release (Troca)"
+                    last_free_event = "Release"
                     last_free_plate = placa
                 else:
                     is_active = False
@@ -432,12 +450,12 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
 
         dock_state_rows.append(
             {
-                "Dock Name": dock,
-                "Foi_Aberta": True,
-                "Ativa_No_Fim": bool(is_active),
-                "Elegivel_Aberta_Ativa": bool(is_active),
+                "Dock Name": str(dock).strip(),
+                "Operou": True,
+                "Mesa_1_21": is_mesa_1_to_21(dock),
+                "Ciclos_Occupy": occ_cnt,
                 "Ultima_Acao": g.iloc[-1]["Action"],
-                "Ultima_Atualizacao": g.iloc[-1]["dt"],
+                "Ativa_No_Fim": bool(is_active),
             }
         )
 
@@ -447,6 +465,10 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
 
     occ_df = pd.DataFrame(occ_rows)
     idle_df = pd.DataFrame(idle_rows)
+
+    # Restringe ao universo de drivers que fizeram check-in no QueueList quando presente
+    if checkin_plates is not None and not occ_df.empty:
+        occ_df = occ_df[occ_df["Placa"].isin(checkin_plates)].copy()
 
     journey_df = pd.DataFrame()
     driver_hist_df = pd.DataFrame()
@@ -477,9 +499,9 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
         driver_hist_df = merged.groupby(
             ["Driver_ID", "Driver_Name", "Placa", "Motorista_Chave"], as_index=False
         ).agg(
-            Viagens_Fila=("Queue Number", "nunique"),
+            CheckIns=("Queue Number", "nunique"),
             Status_Atual=("Status_Operacional", "last"),
-            Primeiro_CheckIn=("CheckIn_Time", "min"),
+            CheckIn_Hora=("CheckIn_Time", "min"),
             Mesas=("Dock Name", lambda s: ", ".join(sort_docks_asc(s.dropna()))),
             Ciclos_DockLog=("Duration Min", "count"),
             Ocup_Media_Min=("Duration Min", "mean"),
@@ -488,21 +510,16 @@ def compute_all_metrics(df: pd.DataFrame, queue_df: pd.DataFrame):
             Estouro_40m=("Espera_CheckIn_Encoste_Min", lambda s: int((s > SLA_WAIT_MAX).sum())),
         )
 
-    d_plates = set(df["Placa"].dropna().unique())
-    q_plates = set(queue_df["Placa"].dropna().unique()) if not queue_df.empty and "Placa" in queue_df.columns else set()
-    all_plates = sorted(d_plates | q_plates)
-
+    all_plates = sorted(checkin_plates) if checkin_plates is not None else sorted(occ_df["Placa"].dropna().unique()) if not occ_df.empty else []
     master_rows = []
     for p in all_plates:
-        in_d = p in d_plates
-        in_q = p in q_plates
-        src = "DockLog + QueueList" if (in_d and in_q) else ("Apenas DockLog" if in_d else "Apenas QueueList")
         p_occ = occ_df[occ_df["Placa"] == p] if not occ_df.empty else pd.DataFrame()
         p_j = journey_df[journey_df["Placa"] == p] if not journey_df.empty else pd.DataFrame()
         master_rows.append(
             {
                 "Placa": p,
-                "Origem_Bases": src,
+                "Driver_ID": p_j["Driver_ID"].iloc[-1] if not p_j.empty else "",
+                "Driver_Name": p_j["Driver_Name"].iloc[-1] if not p_j.empty else "",
                 "Mesas": ", ".join(sort_docks_asc(p_occ["Dock Name"].dropna())) if not p_occ.empty else "",
                 "Ciclos": int(len(p_occ)),
                 "Ocup_Media_Min": float(p_occ["Duration Min"].mean()) if not p_occ.empty else np.nan,
@@ -538,8 +555,6 @@ def build_hourly_management_report(queue_df: pd.DataFrame, occ_df: pd.DataFrame,
             CheckIns_Unicos=("Placa", "nunique"),
             Motoristas_Unicos=("Driver_ID", "nunique"),
             Viagens=("Queue Number", "count"),
-            HV_Qtd=("HV", lambda s: int((s.astype(str).str.upper() == "Y").sum())) if "HV" in q.columns else ("Placa", "count"),
-            Devolucao_Qtd=("Return", lambda s: int((s.astype(str).str.upper() == "Y").sum())) if "Return" in q.columns else ("Placa", "count"),
         )
         hr_w = merged.groupby("Hour", dropna=True).agg(
             Pareados_DockLog=("Occupy Time", "count"),
@@ -572,30 +587,6 @@ def build_hourly_management_report(queue_df: pd.DataFrame, occ_df: pd.DataFrame,
     if "CheckIns_Unicos" in out.columns and "Ciclos_Ocup" in out.columns:
         out["Saldo_Fila_Acum"] = (out["CheckIns_Unicos"].fillna(0) - out["Ciclos_Ocup"].fillna(0)).cumsum()
     return out
-
-
-def build_executive_summary(df_all, queue_all, occ_all, idle_all, master_plates, dock_state_df) -> dict:
-    files_count = int(df_all["_source_file"].nunique()) if "_source_file" in df_all.columns else 1
-    periodo = (
-        f"{df_all['dt'].min().strftime('%d/%m %H:%M')} → {df_all['dt'].max().strftime('%d/%m %H:%M')}"
-        if not df_all.empty else "N/A"
-    )
-    matched = int((master_plates["Origem_Bases"] == "DockLog + QueueList").sum()) if not master_plates.empty else 0
-    return {
-        "Arquivos_ZIP": files_count,
-        "Periodo": periodo,
-        "Mesas_Abertas": int(len(dock_state_df)),
-        "Mesas_Ativas_Fim": int(dock_state_df["Ativa_No_Fim"].sum()) if not dock_state_df.empty else 0,
-        "Linhas_DockLog": int(len(df_all)),
-        "Linhas_QueueList": int(len(queue_all)),
-        "Placas_Unicas": int(len(master_plates)),
-        "Placas_Cruzadas": matched,
-        "Ciclos_Ocupacao": int(len(occ_all)),
-        "Ocup_Media_Min": round(float(occ_all["Duration Min"].mean()), 2) if not occ_all.empty else 0.0,
-        "SLA_Ocup_Pct": round(float((occ_all["Duration Min"] <= SLA_OCC_MAX).mean() * 100), 1) if not occ_all.empty else 0.0,
-        "Idle_Media_Min": round(float(idle_all["Idle Min"].mean()), 2) if not idle_all.empty else 0.0,
-        "SLA_Idle_Pct": round(float((idle_all["Idle Min"] <= SLA_IDLE_MAX).mean() * 100), 1) if not idle_all.empty else 0.0,
-    }
 
 
 def apply_band_filter(series: pd.Series, band: str, sla_max: float) -> pd.Series:
@@ -639,7 +630,7 @@ with st.sidebar:
     queue_uploads = st.file_uploader("2. QueueList (Check-in / Fila)", type=["csv", "xlsx", "xls", "zip"], accept_multiple_files=True)
 
 if not zip_uploads:
-    st.info("Envie o **.zip** com os CSVs do `DockLog` e, se desejar, o **`QueueList_*.csv`** na barra lateral.")
+    st.info("Envie o **.zip** com os CSVs do `DockLog` e o **`QueueList_*.csv`** na barra lateral.")
     st.stop()
 
 df = load_docklog_zip([(f.name, f.getvalue()) for f in zip_uploads])
@@ -650,34 +641,26 @@ if df.empty or "Action" not in df.columns or "Dock Name" not in df.columns:
 queue_df = load_queue_list([(f.name, f.getvalue()) for f in queue_uploads]) if queue_uploads else pd.DataFrame()
 dock_state_df, occ_df, idle_df, journey_df, driver_hist_df, master_plates_df = compute_all_metrics(df, queue_df)
 
-summary = build_executive_summary(df, queue_df, occ_df, idle_df, master_plates_df, dock_state_df)
-with st.expander("📌 Histórico Resumido Consolidado (ZIP Completo + QueueList)", expanded=True):
-    st.dataframe(pd.DataFrame([summary]), use_container_width=True, hide_index=True)
-    st.download_button(
-        "⬇️ Exportar Resumo Executivo (CSV)",
-        pd.DataFrame([summary]).to_csv(index=False).encode("utf-8-sig"),
-        "resumo_executivo_operacao.csv",
-        "text/csv",
-    )
-
 with st.sidebar:
     st.divider()
     st.markdown(f"<h3 style='color:{NEON_GLOW};'>🎛️ Filtros (Lista Suspensa)</h3>", unsafe_allow_html=True)
 
-    dock_mode = st.selectbox(
-        "Estado da Mesa",
-        ["Abertas na operação (Activate)", "Abertas e ativas no fim"],
+    dock_scope = st.selectbox(
+        "Escopo de Mesas que Operaram",
+        ["Mesas 1 a 21 (operaram)", "Todas que operaram"],
         index=0,
     )
-    if dock_mode == "Abertas e ativas no fim" and not dock_state_df.empty:
-        eligible_docks = sort_docks_asc(dock_state_df[dock_state_df["Ativa_No_Fim"]]["Dock Name"])
-    elif not dock_state_df.empty:
-        eligible_docks = sort_docks_asc(dock_state_df["Dock Name"])
-    else:
+    if dock_state_df.empty:
         eligible_docks = []
+    elif dock_scope == "Mesas 1 a 21 (operaram)":
+        eligible_docks = sort_docks_asc(dock_state_df[dock_state_df["Mesa_1_21"]]["Dock Name"])
+    else:
+        eligible_docks = sort_docks_asc(dock_state_df["Dock Name"])
 
-    sel_dock = st.selectbox("Mesa / Bancada", ["Todas (abertas)"] + eligible_docks, index=0)
-    sel_date = st.selectbox("Data", ["Todas"] + [str(d) for d in sorted(df["Date"].unique())], index=0)
+    sel_dock = st.selectbox("Mesa / Bancada", ["Todas (operaram)"] + eligible_docks, index=0)
+
+    dates_source = queue_df["Date"].dropna().unique() if not queue_df.empty else df["Date"].dropna().unique()
+    sel_date = st.selectbox("Data", ["Todas"] + [str(d) for d in sorted(dates_source)], index=0)
     sel_hour = st.selectbox("Hora", ["Todas"] + [f"{h:02d}h" for h in range(24)], index=0)
 
     bands = ["Todos", "Dentro do SLA", "Estouro SLA", "0 - 5 min", "5 - 10 min", "10 - 20 min", "> 20 min"]
@@ -688,8 +671,8 @@ with st.sidebar:
     sel_driver = st.selectbox("Motorista (ID | Nome | Placa)", drivers_opt, index=0)
 
     plates_opt = ["Todas"] + (sorted(master_plates_df["Placa"].dropna().unique()) if not master_plates_df.empty else [])
-    sel_plate = st.selectbox("Placa do Motorista (Unificada)", plates_opt, index=0)
-    sel_src = st.selectbox("Origem da Placa", ["Todas", "DockLog + QueueList", "Apenas DockLog", "Apenas QueueList"], index=0)
+    sel_plate = st.selectbox("Placa (Check-in)", plates_opt, index=0)
+
     sel_cat = st.selectbox("Perfil do Operador", ["Todos"] + sorted(df["Op_Category"].unique()), index=0)
 
     if not journey_df.empty:
@@ -698,10 +681,6 @@ with st.sidebar:
         sel_status = "Todos"
 
 # Aplicação dos filtros
-valid_plates = set(master_plates_df["Placa"]) if not master_plates_df.empty else set()
-if sel_src != "Todas" and not master_plates_df.empty:
-    valid_plates = set(master_plates_df[master_plates_df["Origem_Bases"] == sel_src]["Placa"])
-
 driver_plate_filter = None
 if sel_driver != "Todos" and not driver_hist_df.empty:
     matched_plates = driver_hist_df.loc[driver_hist_df["Motorista_Chave"] == sel_driver, "Placa"].dropna().unique()
@@ -710,7 +689,7 @@ if sel_driver != "Todos" and not driver_hist_df.empty:
 occ_f = occ_df.copy()
 if not occ_f.empty:
     occ_f = occ_f[occ_f["Dock Name"].isin(eligible_docks)]
-    if sel_dock != "Todas (abertas)":
+    if sel_dock != "Todas (operaram)":
         occ_f = occ_f[occ_f["Dock Name"] == sel_dock]
     if sel_date != "Todas":
         occ_f = occ_f[occ_f["Date"].astype(str) == sel_date]
@@ -720,14 +699,12 @@ if not occ_f.empty:
         occ_f = occ_f[occ_f["Placa"].isin(driver_plate_filter)]
     if sel_plate != "Todas":
         occ_f = occ_f[occ_f["Placa"] == sel_plate]
-    elif sel_src != "Todas":
-        occ_f = occ_f[occ_f["Placa"].isin(valid_plates)]
     occ_f = occ_f[apply_band_filter(occ_f["Duration Min"], sel_occ_band, SLA_OCC_MAX)]
 
 idle_f = idle_df.copy()
 if not idle_f.empty:
     idle_f = idle_f[idle_f["Dock Name"].isin(eligible_docks)]
-    if sel_dock != "Todas (abertas)":
+    if sel_dock != "Todas (operaram)":
         idle_f = idle_f[idle_f["Dock Name"] == sel_dock]
     if sel_date != "Todas":
         idle_f = idle_f[idle_f["Date"].astype(str) == sel_date]
@@ -747,14 +724,12 @@ if not journey_f.empty:
         journey_f = journey_f[journey_f["Motorista_Chave"] == sel_driver]
     if sel_plate != "Todas":
         journey_f = journey_f[journey_f["Placa"] == sel_plate]
-    elif sel_src != "Todas":
-        journey_f = journey_f[journey_f["Placa"].isin(valid_plates)]
     if sel_status != "Todos":
         journey_f = journey_f[journey_f["Status_Operacional"] == sel_status]
 
 df_f = df.copy()
-df_f = df_f[df_f["Dock Name"].isna() | df_f["Dock Name"].isin(eligible_docks)]
-if sel_dock != "Todas (abertas)":
+df_f = df_f[df_f["Dock Name"].isin(eligible_docks)]
+if sel_dock != "Todas (operaram)":
     df_f = df_f[df_f["Dock Name"] == sel_dock]
 if sel_date != "Todas":
     df_f = df_f[df_f["Date"].astype(str) == sel_date]
@@ -767,8 +742,6 @@ if sel_cat != "Todos":
 
 plates_f = master_plates_df.copy()
 if not plates_f.empty:
-    if sel_src != "Todas":
-        plates_f = plates_f[plates_f["Origem_Bases"] == sel_src]
     if driver_plate_filter is not None:
         plates_f = plates_f[plates_f["Placa"].isin(driver_plate_filter)]
     if sel_plate != "Todas":
@@ -783,7 +756,7 @@ if not drivers_f.empty:
 
 
 # =========================================================
-# 5. KPIs, 3 POSITIVOS E 3 NEGATIVOS
+# 5. KPIs (SOMENTE KPIs NO TOPO)
 # =========================================================
 avg_idle = idle_f["Idle Min"].mean() if not idle_f.empty else 0.0
 avg_occ = occ_f["Duration Min"].mean() if not occ_f.empty else 0.0
@@ -797,6 +770,12 @@ avg_wait = wait_series.mean() if not wait_series.empty else 0.0
 sla_idle_pct = (idle_f["Idle Min"] <= SLA_IDLE_MAX).mean() * 100 if not idle_f.empty else 0.0
 sla_occ_pct = (occ_f["Duration Min"] <= SLA_OCC_MAX).mean() * 100 if not occ_f.empty else 0.0
 sla_wait_pct = (wait_series <= SLA_WAIT_MAX).mean() * 100 if not wait_series.empty else 0.0
+
+drivers_checkin_count = (
+    int(journey_f["Driver_ID"].nunique())
+    if not journey_f.empty and "Driver_ID" in journey_f.columns
+    else int(len(plates_f))
+)
 
 c1, c2, c3, c4 = st.columns(4)
 
@@ -815,14 +794,14 @@ def kpi_box(col, title, val, sub, status):
 kpi_box(c1, "Bancada Vazia (Meta ≤ 3m)", f"{avg_idle:.1f} min", f"SLA: {sla_idle_pct:.1f}%", "ok" if avg_idle <= SLA_IDLE_MAX else "alert")
 kpi_box(c2, "Bancada Ocupada (Meta ≤ 10m)", f"{avg_occ:.1f} min", f"SLA: {sla_occ_pct:.1f}%", "ok" if avg_occ <= SLA_OCC_MAX else "alert")
 kpi_box(c3, "Espera Check-in (Meta ≤ 40m)", f"{avg_wait:.1f} min", f"SLA: {sla_wait_pct:.1f}%", "ok" if avg_wait <= SLA_WAIT_MAX else "alert")
-kpi_box(c4, "Placas Únicas (Sem Duplicar)", f"{len(plates_f)}", f"{len(eligible_docks)} mesas abertas", "")
+kpi_box(c4, "Drivers Check-in", f"{drivers_checkin_count}", f"{len(eligible_docks)} mesas operaram", "")
 
 pos, neg = [], []
 if not occ_f.empty:
     auto_pct = (occ_f["Release Cat"] == "Sistema (Automático)").mean() * 100
     pos.append(f"<b>Automação de liberação:</b> <b>{auto_pct:.1f}%</b> encerradas pelo sistema.")
     pos.append(f"<b>Aderência bancada vazia (≤ 3m):</b> <b>{sla_idle_pct:.1f}%</b> dentro da meta.")
-    pos.append(f"<b>Base unificada:</b> <b>{len(plates_f)}</b> placas únicas auditadas sem contagem dupla.")
+    pos.append(f"<b>Base check-in:</b> <b>{drivers_checkin_count}</b> drivers únicos auditados.")
 
     neg.append(f"<b>Ocupação > 10 min:</b> aderência de <b>{sla_occ_pct:.1f}%</b> (média {avg_occ:.1f} min).")
     neg.append(f"<b>Ociosidade > 3 min:</b> aderência de <b>{sla_idle_pct:.1f}%</b> (média {avg_idle:.1f} min).")
@@ -946,11 +925,6 @@ with tab3:
         )
         st.divider()
     if not plates_f.empty:
-        src_counts = plates_f["Origem_Bases"].value_counts().reset_index()
-        src_counts.columns = ["Origem", "Placas Únicas"]
-        fig_src = px.bar(src_counts, x="Origem", y="Placas Únicas", text="Placas Únicas", color="Origem", color_discrete_sequence=[NEON_ORANGE, CYAN_ACCENT, AMBER_WARN])
-        fig_src.update_traces(textposition="outside")
-        st.plotly_chart(apply_plotly_neon(fig_src, "Placas Únicas por Origem (Sem Contagem Dupla)", "Origem", "Placas"), use_container_width=True)
         st.dataframe(plates_f.round(1), use_container_width=True, hide_index=True)
 
 with tab4:
@@ -991,7 +965,7 @@ with tab5:
 
 with tab6:
     st.markdown("### 📤 Resumo Gerencial Hora a Hora (Exportação para Gestão)")
-    hourly_df = build_hourly_management_report(queue_df, occ_df, idle_df)
+    hourly_df = build_hourly_management_report(journey_f, occ_f, idle_f)
     if not hourly_df.empty:
         if "CheckIns_Unicos" in hourly_df.columns:
             fig_h = px.bar(
@@ -1018,7 +992,7 @@ with tab6:
         )
         c2.download_button(
             "⬇️ Histórico Motoristas (CSV)",
-            driver_hist_df.round(2).to_csv(index=False).encode("utf-8-sig"),
+            drivers_f.round(2).to_csv(index=False).encode("utf-8-sig"),
             "historico_motoristas_checkin.csv",
             "text/csv",
         )
@@ -1026,7 +1000,7 @@ with tab6:
             "<h2>Resumo Gerencial SPX — Hora a Hora</h2>"
             + hourly_df.round(1).to_html(index=False)
             + "<h3>Top Estouro de Espera (> 40m)</h3>"
-            + (driver_hist_df.sort_values("Estouro_40m", ascending=False).head(25).round(1).to_html(index=False) if not driver_hist_df.empty else "")
+            + (drivers_f.sort_values("Estouro_40m", ascending=False).head(25).round(1).to_html(index=False) if not drivers_f.empty else "")
         )
         c3.download_button(
             "⬇️ Relatório Executivo (HTML p/ PDF)",
